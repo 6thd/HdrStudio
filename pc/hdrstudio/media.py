@@ -315,22 +315,79 @@ def encoder_args(c: EncodeConfig, out: str, dhdr10: str = "") -> list:
     return a
 
 
+# One 4K 10-bit frame is ~25 MB. A single WriteFile of that size to a pipe can fail on Windows
+# under memory pressure (ERROR_NO_SYSTEM_RESOURCES and friends) while the encoder is healthy, so
+# frames are written in bounded slices and a transient failure is retried.
+WRITE_SLICE = 1 << 20
+_TRANSIENT_WINERROR = {8, 14, 1450, 1453}   # NOT_ENOUGH_MEMORY, OUTOFMEMORY, NO_SYSTEM_RESOURCES, WORKING_SET_QUOTA
+_WRITE_RETRIES = 12
+
+
+def _transient(e: OSError) -> bool:
+    import errno
+    if getattr(e, "winerror", None) in _TRANSIENT_WINERROR:
+        return True
+    return getattr(e, "winerror", None) is None and e.errno in (errno.ENOMEM, errno.EAGAIN)
+
+
+def _describe(e: OSError) -> str:
+    w = getattr(e, "winerror", None)
+    return f"{type(e).__name__} errno={e.errno}" + (f" winerror={w}" if w is not None else "") + (f" ({e.strerror})" if e.strerror else "")
+
+
+def exit_code_text(rc) -> str:
+    """Process exit code, with the NTSTATUS hex form for Windows crash codes (e.g. 0xC0000005)."""
+    if rc is None:
+        return "still running"
+    return f"{rc} (0x{rc & 0xFFFFFFFF:08X})" if rc < 0 or rc >= 0xC0000000 else str(rc)
+
+
 class Encoder:
     def __init__(self, c: EncodeConfig, out: Path, log: Path, dhdr10: str = ""):
         out = Path(out).resolve()
         self.out, self._log = out, open(log, "ab")
         # the metadata file is named relative to cwd: an absolute Windows path has a ':' that x265-params cannot carry
+        # bufsize=0: an unbuffered pipe reports exactly how much each write delivered, so a slice that
+        # failed can be retried without duplicating or losing bytes
         self.proc = subprocess.Popen(encoder_args(c, str(out), dhdr10), stdin=subprocess.PIPE, stderr=self._log, stdout=self._log,
-                                     creationflags=NO_WINDOW, cwd=str(Path(out).parent))
+                                     creationflags=NO_WINDOW, cwd=str(Path(out).parent), bufsize=0)
         self.frames = 0
 
     def write(self, *planes):
         try:
             for p in planes:
-                self.proc.stdin.write(p)
-        except (BrokenPipeError, OSError):
-            raise RuntimeError("المرمّز توقف: " + self.tail()) from None
+                self._write_all(memoryview(p).cast("B"))
+        except OSError as e:
+            raise RuntimeError(self._failure(e)) from None
         self.frames += 1
+
+    def _write_all(self, mv):
+        import time
+        at, tries = 0, 0
+        while at < len(mv):
+            try:
+                n = self.proc.stdin.write(mv[at:at + WRITE_SLICE])
+            except BrokenPipeError:
+                raise
+            except OSError as e:
+                if not _transient(e) or tries >= _WRITE_RETRIES or self.proc.poll() is not None:
+                    raise
+                tries += 1
+                time.sleep(min(0.05 * 2 ** tries, 1.0))
+                continue
+            at += n if n is not None else 0
+            tries = 0
+
+    def _failure(self, e: OSError) -> str:
+        """Why the frame could not be delivered: the pipe error, and whether the encoder had exited."""
+        try:
+            rc = self.proc.wait(timeout=5) if isinstance(e, BrokenPipeError) else self.proc.poll()
+        except subprocess.TimeoutExpired:
+            rc = None
+        who = (f"المرمّز خرج بالرمز {exit_code_text(rc)}" if rc is not None
+               else "المرمّز كان ما يزال يعمل: تعذّرت الكتابة إليه")
+        tail = self.tail()
+        return f"المرمّز توقف ({who}؛ {_describe(e)})" + (": " + tail if tail else "")
 
     def tail(self):
         self._log.flush()
@@ -345,7 +402,7 @@ class Encoder:
         msg = self.tail()
         self._log.close()
         if rc != 0:
-            raise RuntimeError(f"فشل الترميز ({rc}): {msg}")
+            raise RuntimeError(f"فشل الترميز ({exit_code_text(rc)}): {msg}")
 
     def abort(self):
         try:
